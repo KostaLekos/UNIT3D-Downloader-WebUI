@@ -1,0 +1,24 @@
+services:
+  nginx:
+    image: nginx:alpine
+    container_name: unit3d-downloader-nginx
+    ports:
+      - "30401:80"
+    volumes:
+      - ./html:/usr/share/nginx/html:ro
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - node
+    restart: unless-stopped
+
+  node:
+    build: .
+    container_name: unit3d-downloader-node
+    volumes:
+      - ./html:/app/html
+      - ./backend:/app/backend
+    expose:
+      - "30402"
+      - "30403"
+    restart: unless-stopped
+

@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Torrent Downloader</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="icon" type="image/png" sizes="512x512" href="/favicon.png">
+  <script src="app.js" defer></script>
+</head>
+<body>
+
+  <aside class="side-panel side-panel-left" id="requests-panel">
+    <button
+      class="panel-toggle"
+      type="button"
+      aria-expanded="false"
+      aria-controls="requests-content"
+    >Requests</button>
+    <div class="panel-content" id="requests-content">
+      <div class="panel-heading">
+        <h2>Requests</h2>
+        <button
+          id="refresh-requests"
+          class="panel-refresh-button"
+          type="button"
+          aria-label="Refresh requests"
+          title="Refresh requests"
+        >Refresh</button>
+      </div>
+      <div id="request-buttons" class="panel-button-list"></div>
+    </div>
+  </aside>
+
+  <main class="container">
+    <h1>Download torrents from UNIT3D</h1>
+
+    <form id="query-form">
+      <label for="query-id">Enter an UNIT3D tracker torrent link or similar-page link/code</label>
+      <input
+        id="query-id"
+        name="queryId"
+        type="text"
+        placeholder="For example: 1.155 or an torrent URL"
+        required
+      >
+      <p>Enter a similar-page code such as 1.155 or 2.155, a similar-page URL, or a torrent URL.</p>
+
+      <button id="submit-button" type="submit">Find torrents</button>
+    </form>
+
+    <p id="status" role="status" aria-live="polite"></p>
+    <section id="options" aria-live="polite"></section>
+    <pre id="result" hidden></pre>
+  </main>
+
+  <aside class="side-panel side-panel-right" id="search-panel">
+    <button
+      class="panel-toggle"
+      type="button"
+      aria-expanded="false"
+      aria-controls="search-content"
+    >Search</button>
+    <div class="panel-content" id="search-content">
+      <div class="panel-heading">
+        <h2>Search</h2>
+        <button id="clear-sidebar-search" class="clear-search-button" type="button">
+          Clear
+        </button>
+      </div>
+      <form id="sidebar-search-form">
+        <label for="sidebar-search-input">Search query</label>
+        <input id="sidebar-search-input" type="text" placeholder="Enter a query">
+        <button type="submit">Send query</button>
+      </form>
+      <div id="search-buttons" class="panel-button-list"></div>
+    </div>
+  </aside>
+
+</body>
+</html>
+
