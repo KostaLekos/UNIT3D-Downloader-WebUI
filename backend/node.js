@@ -33,8 +33,30 @@ async function acquirePickerLock() {
 
 let secrets;
 
+function normalizeTrackerURL(value) {
+  return value.trim()
+    .replace(/^https?:\/\//i, "")
+    .replace(/\/+$/, "");
+}
+
+function normalizeServiceURL(value) {
+  const trimmed = value.trim();
+
+  if (!trimmed) return "";
+
+  const withScheme = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : `https://${trimmed}`;
+
+  return withScheme.replace(/\/+$/, "");
+}
+
 try {
   secrets = JSON.parse(fs.readFileSync(SECRETS_FILE, "utf8"));
+
+  secrets.trackerURL = normalizeTrackerURL(secrets.trackerURL ?? "");
+  secrets.seerrURL = normalizeServiceURL(secrets.seerrURL ?? "");
+  secrets.qbitURL = normalizeServiceURL(secrets.qbitURL ?? "");
 
   if (!secrets.trackerURL?.trim()) {
     throw new Error("The Tracker URL is missing or empty");
@@ -46,14 +68,6 @@ try {
 
   if (!secrets.tmdbReadAccessToken?.trim()) {
     throw new Error("The TMDB token is missing or empty");
-  }
-
-  if (!secrets.seerrURL?.trim()) {
-    throw new Error("The Seerr URL is missing or empty");
-  }
-
-  if (!secrets.seerrApiKey?.trim()) {
-    throw new Error("The Seerr API key is missing or empty");
   }
 
   if (!secrets.qbitURL?.trim()) {
@@ -72,12 +86,12 @@ try {
   process.exit(1);
 }
 
-const TRACKER_URL = secrets.trackerURL.trim();
+const TRACKER_URL = secrets.trackerURL;
 const TRACKER_API_KEY = secrets.trackerApiKey.trim();
 const TMDB_READ_ACCESS_TOKEN = secrets.tmdbReadAccessToken.trim();
-const SEERR_URL = secrets.seerrURL.trim();
+const SEERR_URL = secrets.seerrURL;
 const SEERR_API_KEY = secrets.seerrApiKey.trim();
-const QBIT_URL = secrets.qbitURL.trim();
+const QBIT_URL = secrets.qbitURL;
 const QBIT_USER = secrets.qbitUsername.trim();
 const QBIT_PASS = secrets.qbitPassword.trim();
 
