@@ -433,8 +433,12 @@ if (removeQbitMatch) {
       cwd: "/app/backend",
       env: {
         ...process.env,
-        SEERR_URL,
-        SEERR_API_KEY
+        QBIT_URL,
+        QBIT_USER,
+        QBIT_PASS,
+        TRACKER_URL,
+        TMDB_READ_ACCESS_TOKEN
+
       },
       stdio: ["ignore", "pipe", "pipe"]
     }
