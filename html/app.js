@@ -12,6 +12,31 @@ const seerrRequestedTvIds = new Set();
 const clearSidebarSearchButton = document.getElementById("clear-sidebar-search");
 let currentQueryId = "";
 
+const otherSourcesContent = document.getElementById("other-sources-content");
+const otherSourcesPagers = [
+  document.getElementById("other-sources-pager-top"),
+  document.getElementById("other-sources-pager-bottom")
+];
+const refreshOtherSourcesButton = document.getElementById("refresh-other-sources");
+
+const PAGE_LENGTHS = [
+  { label: "10", value: 10 },
+  { label: "50", value: 50 },
+  { label: "100", value: 100 },
+  { label: "All", value: "all" }
+];
+
+let otherSourcesPageLength = 10;
+let otherSourcesFirstRow = 0;
+let otherSourcesRows = [];
+let otherSourcesTotal = 0;
+let otherSourcesRequest = 0;
+
+function otherSourcesTmdbId() {
+  const match = currentQueryId.match(/^[12]\.(\d+)$/);
+  return match ? match[1] : "0";
+}
+
 clearSidebarSearchButton.addEventListener("click", () => {
   sidebarSearchInput.value = "";
   searchButtons.replaceChildren();
@@ -345,9 +370,12 @@ document
   .getElementById("refresh-requests")
   .addEventListener("click", loadSeerrRequests);
 
+refreshOtherSourcesButton.addEventListener("click", loadOtherSourcesPage);
+
 loadSeerrRequests();
 renderQueryButtons(searchButtons, []);
 updateShowToggleFromQuery();
+loadOtherSourcesPage();
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -450,6 +478,9 @@ form.addEventListener("submit", async (event) => {
     }
 
     renderListing(data);
+    // The queried item is excluded from the other-sources block, so that block
+    // repages itself for the new item on the page and page length kept.
+    loadOtherSourcesPage();
     status.textContent = "Choose a category.";
   } catch (error) {
     status.textContent = error.message || "The request failed.";
@@ -681,17 +712,12 @@ function renderListing(data) {
     categoryButtons.appendChild(button);
   }
 
-  const leftoversSection = document.createElement("section");
-  leftoversSection.className = "leftovers-section";
-
   options.appendChild(categoryButtons);
   options.appendChild(subcategoryDivider);
   options.appendChild(subcategoryButtons);
   options.appendChild(torrentList);
-  options.appendChild(leftoversSection);
 
   renderPinnedSection(pinnedSection, data);
-  renderLeftoversSection(leftoversSection, data);
 
   if (data.categories?.length) {
     categoryButtons.querySelector("button").click();
@@ -751,7 +777,7 @@ function makeQbitBadge() {
   return badge;
 }
 
-function makeRemoveButton(row, listing) {
+function makeRemoveButton(row, applyRowChange) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "download-button remove-button";
@@ -779,13 +805,7 @@ function makeRemoveButton(row, listing) {
         );
       }
 
-      for (const key of ["pinned", "leftovers"]) {
-        listing[key] = (listing[key] || []).filter(
-          (entry) => entry.unitKey !== row.unitKey
-        );
-      }
-
-      renderListing(listing);
+      applyRowChange(row, true);
       status.textContent = message;
     } catch (error) {
       status.textContent = `Could not remove it: ${error.message}`;
@@ -796,7 +816,7 @@ function makeRemoveButton(row, listing) {
   return button;
 }
 
-function makeRecheckButton(row, listing) {
+function makeRecheckButton(row, applyRowChange) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "download-button recheck-button";
@@ -834,16 +854,12 @@ function makeRecheckButton(row, listing) {
       }
 
       if (result.cleared) {
-        for (const key of ["pinned", "leftovers"]) {
-          listing[key] = (listing[key] || []).filter(
-            (entry) => entry.unitKey !== row.unitKey
-          );
-        }
+        applyRowChange(row, true);
       } else {
         row.inQbittorrent = result.inQbittorrent === true;
+        applyRowChange(row, false);
       }
 
-      renderListing(listing);
       status.textContent = result.message;
     } catch (error) {
       status.textContent = `Recheck failed: ${error.message}`;
@@ -854,7 +870,7 @@ function makeRecheckButton(row, listing) {
   return button;
 }
 
-function makeEntryRow(row, listing) {
+function makeEntryRow(row, applyRowChange) {
   const rowElement = document.createElement("div");
 
   const name = document.createElement("h4");
@@ -892,9 +908,9 @@ function makeEntryRow(row, listing) {
   }
 
   if (row.state === "deprecated" && row.inQbittorrent === true && row.removeUrl) {
-    rowElement.appendChild(makeRemoveButton(row, listing));
+    rowElement.appendChild(makeRemoveButton(row, applyRowChange));
   } else if (row.checkUrl) {
-    rowElement.appendChild(makeRecheckButton(row, listing));
+    rowElement.appendChild(makeRecheckButton(row, applyRowChange));
   }
 
   return rowElement;
@@ -908,6 +924,15 @@ function renderPinnedSection(section, listing) {
     section.hidden = true;
     return;
   }
+
+  const applyRowChange = (row, cleared) => {
+    if (cleared) {
+      listing.pinned = (listing.pinned || []).filter(
+        (entry) => entry.unitKey !== row.unitKey
+      );
+    }
+    renderListing(listing);
+  };
 
   const heading = document.createElement("h3");
   heading.textContent = "Content you already have for this item";
@@ -925,18 +950,18 @@ function renderPinnedSection(section, listing) {
     section,
     "Delisted from this tracker or replaced by a season pack",
     pinned.filter((entry) => entry.state !== "external"),
-    listing
+    applyRowChange
   );
 
   appendPinnedGroup(
     section,
     "Already in the media library from another source",
     pinned.filter((entry) => entry.state === "external"),
-    listing
+    applyRowChange
   );
 }
 
-function appendPinnedGroup(section, title, rows, listing) {
+function appendPinnedGroup(section, title, rows, applyRowChange) {
   if (!rows.length) return;
 
   const groupHeading = document.createElement("h4");
@@ -945,51 +970,249 @@ function appendPinnedGroup(section, title, rows, listing) {
   section.appendChild(groupHeading);
 
   for (const entry of rows) {
-    const entryRow = makeEntryRow(entry, listing);
+    const entryRow = makeEntryRow(entry, applyRowChange);
     entryRow.className = "pinned-row";
     section.appendChild(entryRow);
   }
 }
 
-function renderLeftoversSection(section, listing) {
-  section.replaceChildren();
+function otherSourcesPageLabel() {
+  return otherSourcesPageLength === "all"
+    ? "all"
+    : String(otherSourcesPageLength);
+}
 
-  const leftovers = listing.leftovers || [];
-  if (!leftovers.length) {
-    section.hidden = true;
+function otherSourcesPage() {
+  return otherSourcesPageLength === "all"
+    ? 1
+    : Math.floor(otherSourcesFirstRow / otherSourcesPageLength) + 1;
+}
+
+function otherSourcesPageCount() {
+  if (otherSourcesPageLength === "all") return 1;
+  return Math.max(1, Math.ceil(otherSourcesTotal / otherSourcesPageLength));
+}
+
+function applyOtherSourcesRowChange(row, cleared) {
+  if (cleared) {
+    otherSourcesRows = otherSourcesRows.filter(
+      (entry) => entry.unitKey !== row.unitKey
+    );
+    otherSourcesTotal = Math.max(0, otherSourcesTotal - 1);
+  }
+
+  renderOtherSourcesBlock();
+}
+
+function markOtherSourcesTorrentState(torrentId, inQbittorrent) {
+  let touched = false;
+
+  for (const row of otherSourcesRows) {
+    if (row.id != null && String(row.id) === String(torrentId)) {
+      row.inQbittorrent = inQbittorrent;
+      touched = true;
+    }
+  }
+
+  if (touched) renderOtherSourcesBlock();
+}
+
+function renderOtherSourcesBlock() {
+  otherSourcesContent.replaceChildren();
+
+  if (!otherSourcesTotal) {
+    const empty = document.createElement("p");
+    empty.className = "source-note";
+    empty.textContent =
+      "The library map holds nothing from another source, no episode a season pack replaced, and no delisted torrent.";
+    otherSourcesContent.appendChild(empty);
+    renderOtherSourcesPagers();
     return;
   }
 
-  const heading = document.createElement("h3");
-  heading.textContent = "Leftovers across the whole library";
-  section.appendChild(heading);
-
-  if ((listing.leftoverTotal || 0) > leftovers.length) {
-    const note = document.createElement("p");
-    note.textContent = `Showing ${leftovers.length} of ${listing.leftoverTotal}.`;
-    section.appendChild(note);
+  if (!otherSourcesRows.length) {
+    const empty = document.createElement("p");
+    empty.className = "source-note";
+    empty.textContent =
+      "This page has no rows. Choose another page length or go to a previous page.";
+    otherSourcesContent.appendChild(empty);
+    renderOtherSourcesPagers();
+    return;
   }
 
   let group = null;
   let groupKey = null;
 
-  for (const row of leftovers) {
+  for (const row of otherSourcesRows) {
     if (groupKey !== String(row.tmdbId)) {
       groupKey = String(row.tmdbId);
 
       group = document.createElement("div");
-      group.className = "leftover-group";
+      group.className = "source-group";
 
       const name = document.createElement("h4");
       name.textContent = row.itemName || `TMDB ${row.tmdbId}`;
       group.appendChild(name);
 
-      section.appendChild(group);
+      otherSourcesContent.appendChild(group);
     }
 
-    const entryRow = makeEntryRow(row, listing);
-    entryRow.className = "leftover-row";
+    const entryRow = makeEntryRow(row, applyOtherSourcesRowChange);
+    entryRow.className = "source-row";
     group.appendChild(entryRow);
+  }
+
+  renderOtherSourcesPagers();
+}
+
+function renderOtherSourcesPagers() {
+  const lengthIsNumber = otherSourcesPageLength !== "all";
+
+  for (const [index, pager] of otherSourcesPagers.entries()) {
+    pager.replaceChildren();
+
+    if (index === 0) {
+      const note = document.createElement("p");
+      note.className = "pager-note";
+      note.textContent =
+        `Page ${otherSourcesPage()} of ${otherSourcesPageCount()} · ` +
+        `${otherSourcesPageLabel()} rows per page · ` +
+        `${otherSourcesTotal} row(s) in all`;
+      pager.appendChild(note);
+    }
+
+    const previousButton = document.createElement("button");
+    previousButton.type = "button";
+    previousButton.textContent = "Previous page";
+    previousButton.title = "Go to the previous page of this block";
+    previousButton.disabled = !lengthIsNumber || otherSourcesFirstRow === 0;
+    previousButton.addEventListener("click", () => {
+      if (otherSourcesPageLength === "all") return;
+      otherSourcesFirstRow = Math.max(
+        0,
+        otherSourcesFirstRow - otherSourcesPageLength
+      );
+      loadOtherSourcesPage();
+    });
+    pager.appendChild(previousButton);
+
+    const nextButton = document.createElement("button");
+    nextButton.type = "button";
+    nextButton.textContent = "Next page";
+    nextButton.title = "Go to the next page of this block";
+    nextButton.disabled =
+      !lengthIsNumber ||
+      otherSourcesFirstRow + otherSourcesPageLength >= otherSourcesTotal;
+    nextButton.addEventListener("click", () => {
+      if (otherSourcesPageLength === "all") return;
+
+      const nextStart = otherSourcesFirstRow + otherSourcesPageLength;
+      if (nextStart >= otherSourcesTotal) return;
+
+      otherSourcesFirstRow = nextStart;
+      loadOtherSourcesPage();
+    });
+    pager.appendChild(nextButton);
+
+    for (const option of PAGE_LENGTHS) {
+      const sizeButton = document.createElement("button");
+      sizeButton.type = "button";
+      sizeButton.textContent = option.label;
+      sizeButton.title = `Show ${option.label} rows per page in this block`;
+      sizeButton.setAttribute(
+        "aria-pressed",
+        option.value === otherSourcesPageLength ? "true" : "false"
+      );
+      sizeButton.addEventListener("click", () => {
+        setOtherSourcesPageLength(option.value);
+      });
+      pager.appendChild(sizeButton);
+    }
+  }
+}
+
+function setOtherSourcesPageLength(value) {
+  if (value === otherSourcesPageLength) return;
+
+  const firstRow = otherSourcesPageLength === "all" ? 0 : otherSourcesFirstRow;
+  otherSourcesPageLength = value;
+
+  // Keeping the first visible row means a page-length change does not jump the
+  // reader away from the entry they were looking at.
+  otherSourcesFirstRow =
+    value === "all" ? 0 : Math.floor(firstRow / value) * value;
+
+  loadOtherSourcesPage();
+}
+
+async function loadOtherSourcesPage() {
+  const requestId = ++otherSourcesRequest;
+  const size =
+    otherSourcesPageLength === "all"
+      ? "all"
+      : String(otherSourcesPageLength);
+  const offset =
+    otherSourcesPageLength === "all" ? 0 : otherSourcesFirstRow;
+
+  otherSourcesContent.replaceChildren();
+
+  const pending = document.createElement("p");
+  pending.className = "source-note";
+  pending.textContent = "Loading this page…";
+  otherSourcesContent.appendChild(pending);
+
+  try {
+    const response = await fetch(
+      `/library-leftovers?tmdbId=${otherSourcesTmdbId()}` +
+      `&offset=${offset}&size=${size}`
+    );
+    const text = await response.text();
+
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      // The server's own message is plain text, so show it instead of a parse error.
+      throw new Error(
+        text.trim() ||
+        `This page returned an unreadable response (HTTP ${response.status}).`
+      );
+    }
+
+    if (!response.ok) {
+      throw new Error(
+        data.error ||
+        text.trim() ||
+        `This page request failed (HTTP ${response.status}).`
+      );
+    }
+
+    // A newer page request won while this one was in flight.
+    if (requestId !== otherSourcesRequest) return;
+
+    otherSourcesRows = data.rows || [];
+    otherSourcesTotal = data.total ?? 0;
+
+    if (otherSourcesPageLength !== "all") {
+      const lastStart =
+        (otherSourcesPageCount() - 1) * otherSourcesPageLength;
+      if (otherSourcesFirstRow > lastStart) {
+        otherSourcesFirstRow = lastStart;
+      }
+    }
+
+    renderOtherSourcesBlock();
+  } catch (error) {
+    if (requestId !== otherSourcesRequest) return;
+
+    otherSourcesContent.replaceChildren();
+
+    const message = document.createElement("p");
+    message.className = "source-note";
+    message.textContent = error.message || "Could not load this page.";
+    otherSourcesContent.appendChild(message);
+
+    renderOtherSourcesPagers();
   }
 }
 
@@ -1145,6 +1368,7 @@ function renderTorrents(category, parentName, container, listing, animeCheckbox,
             }
           }
 
+          markOtherSourcesTorrentState(torrent.id, false);
           renderListing(listing);
           status.textContent = message || "Removed; category locks updated.";
         } catch (error) {
@@ -1223,6 +1447,7 @@ function renderTorrents(category, parentName, container, listing, animeCheckbox,
           }
         }
 
+        markOtherSourcesTorrentState(torrent.id, true);
         renderListing(listing);
         status.textContent = message || "Torrent sent to qBittorrent.";
       } catch (error) {

@@ -243,9 +243,6 @@ def category_for_input(value, categories):
     return None
 
 
-LEFTOVER_LIMIT = 200
-
-
 def cached_item_entries(item_id):
     """Return cached grading entries stamped with the queried item."""
     entries = {}
@@ -340,62 +337,6 @@ def pinned_rows(db, tmdb_id, kind, listed_ids, qbit_index, cached_entries):
 
     rows.sort(key=lambda row: 0 if row["state"] == "deprecated" else 1)
     return rows
-
-
-def leftover_rows(db, current_tmdb_id, qbit_index):
-    """Build the leftovers panel that lists such rows for every other item."""
-    rows = []
-    total = 0
-
-    for unit in library_map.all_units(db):
-        if int(unit["tmdb_id"]) == current_tmdb_id:
-            continue
-
-        state = (
-            "external"
-            if unit["source"] == library_map.SOURCE_EXTERNAL
-            else "deprecated"
-        )
-        individual_episode = unit["season"] > 0 and unit["episode"] > 0
-
-        if not (state == "external" or individual_episode or unit["superseded"]):
-            continue
-
-        total += 1
-        torrent_id = str(unit["torrent_id"]) if unit["torrent_id"] else None
-
-        if len(rows) < LEFTOVER_LIMIT:
-            rows.append({
-                "tmdbId": unit["tmdb_id"],
-                "itemName": unit.get("item_name") or f"TMDB {unit['tmdb_id']}",
-                "kind": unit["kind"],
-                "season": unit["season"],
-                "episode": unit["episode"],
-                "unitKey": library_map.unit_key(
-                    unit["tmdb_id"], unit["kind"], unit["season"], unit["episode"]
-                ),
-                "label": unit["label"],
-                "id": torrent_id,
-                "name": unit.get("torrent_name") or "",
-                "state": state,
-                "removeUrl": f"/qbit-torrents/{torrent_id}" if torrent_id else None,
-                "checkUrl": (
-                    f"/library-items?tmdbId={unit['tmdb_id']}"
-                    f"&kind={unit['kind']}&season={unit['season']}"
-                    f"&episode={unit['episode']}"
-                ),
-                "superseded": bool(unit["superseded"]),
-                "inQbittorrent": bool(qbit_index and torrent_id in qbit_index),
-                "removeUrl": (
-                    f"/qbit-torrents/{torrent_id}"
-                    if torrent_id
-                    else "/library-items"
-                    f"?tmdbId={unit['tmdb_id']}&kind={unit['kind']}"
-                    f"&season={unit['season']}&episode={unit['episode']}"
-                ),
-            })
-
-    return rows, total
 
 
 def mini_shell(categories, graded_torrents):
@@ -638,7 +579,6 @@ def main():
         pinned = pinned_rows(
             db, tmdb_id, kind, all_torrent_ids, qbit_index, cached_entries
         )
-        leftovers, leftover_total = leftover_rows(db, tmdb_id, qbit_index)
 
         stored_units = db.execute("SELECT COUNT(*) FROM units").fetchone()[0]
 
@@ -663,7 +603,7 @@ def main():
         print(
             f"Listing summary for {identifier}: {len(all_torrent_ids)} torrent(s) listed, "
             f"{len(graded_torrents)} graded, {len(cached_entries)} cached under this "
-            f"item, {len(pinned)} pinned row(s), {leftover_total} leftover row(s), "
+            f"item, {len(pinned)} pinned row(s), "
             f"{stored_units} unit(s) stored overall, qBittorrent "
             f"{'available' if qbit_index is not None else 'unavailable'}.",
             file=sys.stderr,
@@ -676,8 +616,6 @@ def main():
             "totalTorrents": len(all_torrent_ids),
             "categories": category_results,
             "pinned": pinned,
-            "leftovers": leftovers,
-            "leftoverTotal": leftover_total,
         }, ensure_ascii=False))
 
     except (

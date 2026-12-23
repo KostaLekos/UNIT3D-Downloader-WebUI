@@ -15,6 +15,7 @@ const TORRENT_DOWNLOADER_SCRIPT = path.join(BACKEND_DIR, "torrent_downloader.py"
 const TORRENT_REMOVER_SCRIPT = path.join(BACKEND_DIR, "torrent_remover.py");
 const LIBRARY_CHECK_SCRIPT = path.join(BACKEND_DIR, "jellyfin_check.py");
 const LIBRARY_SCAN_SCRIPT = path.join(BACKEND_DIR, "jellyfin_scan.py");
+const LIBRARY_LEFTOVERS_SCRIPT = path.join(BACKEND_DIR, "library_leftovers.py");
 const SEERR_SCRIPT = path.join(BACKEND_DIR, "seerr_requests.py");
 const TMDB_SEARCH_SCRIPT = path.join(BACKEND_DIR, "tmdb_search.py");
 
@@ -559,6 +560,77 @@ const libraryItemMatch =
       } catch {
         console.error("Library record check returned invalid JSON:", stdout);
         reply(502, "The library record check returned an invalid response.");
+      }
+    });
+
+    return;
+  }
+
+const otherSourcesMatch =
+  req.method === "GET" && /^\/library-leftovers(?:\?|$)/.test(req.url);
+
+  if (otherSourcesMatch) {
+    const requestUrl = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+    const tmdbId = requestUrl.searchParams.get("tmdbId") || "0";
+    const offset = requestUrl.searchParams.get("offset") || "0";
+    const size = requestUrl.searchParams.get("size") || "10";
+
+    if (
+      !/^\d+$/.test(tmdbId) ||
+      !/^\d+$/.test(offset) ||
+      !/^(?:\d+|all)$/.test(size)
+    ) {
+      return reply(400, "tmdbId and offset must be numbers; size must be a number or \"all\".");
+    }
+
+    const child = spawn(
+      "python3",
+      ["-u", LIBRARY_LEFTOVERS_SCRIPT, tmdbId, offset, size],
+      {
+        cwd: BACKEND_DIR,
+        env: {
+          ...process.env,
+          QBIT_URL,
+          QBIT_USER,
+          QBIT_PASS,
+          TRACKER_URL
+        },
+        stdio: ["ignore", "pipe", "pipe"]
+      }
+    );
+
+    let stdout = "";
+    let stderr = "";
+
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", chunk => { stdout += chunk; });
+    child.stderr.on("data", chunk => { stderr += chunk; });
+
+    child.on("error", error => {
+      console.error("Could not start the other-sources pager:", error);
+      reply(500, "Could not page through the other-sources listing.");
+    });
+
+    child.on("close", code => {
+      if (res.writableEnded || res.destroyed) return;
+
+      if (code !== 0) {
+        console.error("Other-sources paging failed:", stderr);
+        reply(502, stderr.trim() || "Could not page through the other-sources listing.");
+        return;
+      }
+
+      try {
+        JSON.parse(stdout);
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store"
+        });
+        res.end(stdout);
+      } catch {
+        console.error("Other-sources pager returned invalid JSON:", stdout);
+        reply(502, "The other-sources pager returned an invalid response.");
       }
     });
 
