@@ -6,6 +6,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 import requests
 
+from torrent_hash import record_hash
+
 
 def require_env(name):
     value = os.environ.get(name, "").strip()
@@ -88,28 +90,29 @@ def main():
         data["savepath"] = f"/data/jellyfin/{section}/{name}/{folder}"
 
     session = requests.Session()
-    login = session.post(
-        f"{base_url}/api/v2/auth/login",
-        data={"username": username, "password": password},
-        timeout=30,
-    )
-    login.raise_for_status()
-
-    if login.status_code not in (200, 204) or (
-        login.status_code == 200 and login.text.strip() != "Ok."
-    ):
-        raise RuntimeError(
-            f"Login was rejected: HTTP {login.status_code}, response {login.text!r}"
+    try:
+        login = session.post(
+            f"{base_url}/api/v2/auth/login",
+            data={"username": username, "password": password},
+            timeout=30,
         )
+        login.raise_for_status()
 
-    with torrent_file.open("rb") as torrent:
-        response = session.post(
-            f"{base_url}/api/v2/torrents/add",
-            data=data,
-            files={"torrents": (torrent_file.name, torrent, "application/x-bittorrent")},
-            timeout=120,
-        )
-    
+        if login.status_code not in (200, 204) or (
+            login.status_code == 200 and login.text.strip() != "Ok."
+        ):
+            raise RuntimeError(
+                f"Login was rejected: HTTP {login.status_code}, response {login.text!r}"
+            )
+
+        with torrent_file.open("rb") as torrent:
+            response = session.post(
+                f"{base_url}/api/v2/torrents/add",
+                data=data,
+                files={"torrents": (torrent_file.name, torrent, "application/x-bittorrent")},
+                timeout=120,
+            )
+
         response.raise_for_status()
 
         try:
@@ -122,9 +125,14 @@ def main():
                 raise RuntimeError(f"qBittorrent did not add the torrent: {result}")
         elif response.text.strip() != "Ok.":
             raise RuntimeError(f"Unexpected response from qBittorrent: {response.text!r}")
-
+    finally:
+        try:
+            record_hash(torrent_file)
+        except (OSError, ValueError):
+            pass
         torrent_file.unlink()
-        print(f"Added {torrent_file.name} to category {category!r} and deleted the torrent file.")
+
+    print(f"Added {torrent_file.name} to category {category!r} and deleted the torrent file.")
 
 if __name__ == "__main__":
     try:

@@ -10,6 +10,7 @@ from torrent_picker import (
     QBIT_USERNAME,
     TORRENT_CACHE_DIR,
     bencode_info_hash,
+    cached_info_hash,
 )
 
 
@@ -18,12 +19,18 @@ def main():
         raise ValueError("Usage: torrent_remover.py TORRENT_ID")
 
     torrent_id = sys.argv[1]
-    torrent_file = TORRENT_CACHE_DIR / f"{torrent_id}.torrent"
+    info_hash = cached_info_hash(torrent_id)
 
-    if not torrent_file.is_file():
-        raise FileNotFoundError("Cached torrent file not found; run the picker again.")
+    if not info_hash:
+        torrent_file = TORRENT_CACHE_DIR / f"{torrent_id}.torrent"
+        if torrent_file.is_file():
+            info_hash = bencode_info_hash(torrent_file.read_bytes())
 
-    info_hash = bencode_info_hash(torrent_file.read_bytes())
+    if not info_hash:
+        raise ValueError(
+            "No info hash is cached for this torrent; it can only be "
+            "removed if it was added to qBittorrent through this site."
+        )
 
     with requests.Session() as session:
         login = session.post(

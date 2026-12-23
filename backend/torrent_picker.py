@@ -8,8 +8,10 @@ import sys
 import time
 from pathlib import Path
 from urllib.parse import urlparse
-import hashlib
 import requests
+
+from torrent_hash import bencode_info_hash
+from torrent_grader import grade_and_cache
 
 
 def require_env(name):
@@ -26,17 +28,23 @@ TORRENT_GRADER_SCRIPT = Path(__file__).resolve().parent / "torrent_grader.py"
 TMDB_READ_ACCESS_TOKEN = require_env("TMDB_READ_ACCESS_TOKEN")
 
 TORRENT_CACHE_DIR = Path(__file__).resolve().parent / ".torrent_cache"
+
+# Bump when grading changes so stale entries are re-graded.
+# Keep in sync with CACHE_VERSION in torrent_grader.py.
+CACHE_VERSION = 1
 QBIT_URL = require_env("QBIT_URL")
 QBIT_USERNAME = require_env("QBIT_USER")
 QBIT_PASSWORD = require_env("QBIT_PASS")
 
-# Leave at least 2.1 seconds between API-using calls.
+# Tracker-request pacing, measured from request start to request start:
+# at most ~28 tracker requests per minute. Response latency is not added
+# to the gap, so slow responses don't waste rate-limit budget.
 MIN_SECONDS_BETWEEN_RUNS = 2.1
 last_run_time = 0.0
 
 
 def wait_for_api_slot():
-    """Wait as needed to stay under 30 API requests per minute."""
+    """Wait as needed to stay under 30 tracker requests per minute."""
     if last_run_time:
         wait = MIN_SECONDS_BETWEEN_RUNS - (time.monotonic() - last_run_time)
         if wait > 0:
@@ -51,13 +59,13 @@ def mark_api_request():
 def run_script(script, argument):
     """Run a neighboring script, spacing API-using runs."""
     wait_for_api_slot()
+    mark_api_request()
 
     result = subprocess.run(
         [sys.executable, str(script), str(argument)],
         capture_output=True,
         text=True,
     )
-    mark_api_request()
 
     if result.returncode != 0:
         detail = result.stderr.strip() or result.stdout.strip()
@@ -120,19 +128,15 @@ def get_tmdb_name(item_id):
     kind, tmdb_id = item_id.split(".", 1)
     endpoint_type = "movie" if kind == "1" else "tv"
 
-    wait_for_api_slot()
-    try:
-        response = requests.get(
-            f"https://api.themoviedb.org/3/{endpoint_type}/{tmdb_id}",
-            headers={
-                "Authorization": f"Bearer {TMDB_READ_ACCESS_TOKEN}",
-                "Accept": "application/json",
-            },
-            timeout=30,
-        )
-        response.raise_for_status()
-    finally:
-        mark_api_request()
+    response = requests.get(
+        f"https://api.themoviedb.org/3/{endpoint_type}/{tmdb_id}",
+        headers={
+            "Authorization": f"Bearer {TMDB_READ_ACCESS_TOKEN}",
+            "Accept": "application/json",
+        },
+        timeout=30,
+    )
+    response.raise_for_status()
 
     data = response.json()
     return data.get("title") or data.get("name") or f"TMDB ID {tmdb_id}"
@@ -153,6 +157,12 @@ def parse_torrent_lister_output(text):
     torrent_names = {
         str(torrent_id): str(title)
         for torrent_id, title in data.get("torrent_names", {}).items()
+    }
+
+    attributes = {
+        str(torrent_id): attrs
+        for torrent_id, attrs in data.get("attributes", {}).items()
+        if isinstance(attrs, dict)
     }
 
     if item_type == "movie":
@@ -183,19 +193,44 @@ def parse_torrent_lister_output(text):
                 for child, torrent_ids in children.items()
             }
 
-    return item_type, categories, torrent_names
+    return item_type, categories, torrent_names, attributes
 
 
-def parse_grade(text):
-    match = re.search(
-        r"Total grade:\s*([0-9]+(?:\.[0-9]+)?)\s*/\s*100",
-        text,
+def ranking_key(item, item_attributes):
+    """Order by grade, then by how proven the release is, then by id."""
+    attributes = item_attributes.get(item["id"], {})
+    return (
+        -item["grade"],
+        -int(attributes.get("times_completed") or 0),
+        -int(attributes.get("seeders") or 0),
+        item["id"],
     )
-    if not match:
-        raise ValueError(
-            "Could not find 'Total grade: N/100' in torrent_grader.py output."
-        )
-    return float(match.group(1))
+
+
+def load_cached_grade(torrent_id):
+    """Return (grade, info) from a valid cache entry, or None."""
+    if not re.fullmatch(r"\d+", torrent_id):
+        return None
+
+    cache_file = TORRENT_CACHE_DIR / f"{torrent_id}.json"
+    try:
+        entry = json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+    if entry.get("v") != CACHE_VERSION:
+        return None
+
+    grade = entry.get("grade")
+    info = entry.get("info")
+    if (
+        not isinstance(grade, (int, float))
+        or not isinstance(info, str)
+        or not info
+    ):
+        return None
+
+    return grade, info
 
 
 def category_for_input(value, categories):
@@ -214,55 +249,30 @@ def category_for_input(value, categories):
     return None
 
 
-def bencode_info_hash(data):
-    """Return the SHA-1 info-hash from a .torrent file."""
-    def parse(index):
-        start = index
-        token = data[index:index + 1]
+def cached_info_hash(torrent_id):
+    """Return the info-hash recorded when the torrent file was fetched."""
+    if not re.fullmatch(r"\d+", torrent_id):
+        return None
 
-        if token == b"i":
-            end = data.index(b"e", index)
-            return int(data[index + 1:end]), end + 1
+    cache_file = TORRENT_CACHE_DIR / f"{torrent_id}.json"
+    try:
+        entry = json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
 
-        if token == b"l":
-            index += 1
-            values = []
-            while data[index:index + 1] != b"e":
-                value, index = parse(index)
-                values.append(value)
-            return values, index + 1
-
-        if token == b"d":
-            index += 1
-            values = {}
-            info_span = None
-            while data[index:index + 1] != b"e":
-                key, index = parse(index)
-                value_start = index
-                value, index = parse(index)
-                values[key] = value
-                if key == b"info":
-                    info_span = (value_start, index)
-            return (values, info_span), index + 1
-
-        colon = data.index(b":", index)
-        length = int(data[index:colon])
-        begin = colon + 1
-        end = begin + length
-        return data[begin:end], end
-
-    parsed, _ = parse(0)
-    info = parsed[0].get(b"info")
-    span = parsed[1]
-    if info is None or span is None:
-        raise ValueError("Torrent file has no info dictionary")
-
-    start, end = span
-    return hashlib.sha1(data[start:end]).hexdigest()
+    info_hash = entry.get("hash")
+    if isinstance(info_hash, str) and re.fullmatch(r"[0-9a-f]{40}", info_hash):
+        return info_hash
+    return None
 
 
 def check_qbittorrent(torrent_ids):
-    """Cache tracker torrent files and return {torrent_id: bool or None}."""
+    """Return {torrent_id: bool or None} using info-hashes from the cache.
+
+    A hash is stored in a torrent's cache entry when its .torrent file is
+    fetched (download or torrent-file routes); never-fetched torrents
+    report None. Listing no longer downloads torrent files.
+    """
     statuses = {str(tid): None for tid in torrent_ids}
 
     if not QBIT_URL or not QBIT_USERNAME or not QBIT_PASSWORD:
@@ -301,28 +311,9 @@ def check_qbittorrent(torrent_ids):
     }
 
     for torrent_id in statuses:
-        try:
-            link_file = TORRENT_CACHE_DIR / f"{torrent_id}.json"
-            cached_file = TORRENT_CACHE_DIR / f"{torrent_id}.torrent"
-
-            link_data = json.loads(link_file.read_text(encoding="utf-8"))
-            download_url = link_data.get("url", "")
-            parsed_url = urlparse(download_url)
-            if parsed_url.scheme != "https" or parsed_url.hostname != TRACKER_URL:
-                raise ValueError("Invalid tracker download URL")
-
-            if not cached_file.exists():
-                response = requests.get(download_url, timeout=30)
-                response.raise_for_status()
-                cached_file.write_bytes(response.content)
-
-            info_hash = bencode_info_hash(cached_file.read_bytes())
+        info_hash = cached_info_hash(torrent_id)
+        if info_hash:
             statuses[torrent_id] = info_hash in existing_hashes
-        except (OSError, ValueError, KeyError, requests.RequestException) as error:
-            print(
-                f"Could not check torrent {torrent_id}: {error}",
-                file=sys.stderr,
-            )
 
     return statuses
 
@@ -428,7 +419,11 @@ def main():
         # A direct torrent URL still returns its grader output as plain text,
         # wrapped in JSON for the website.
         if page_type == "torrent":
-            output = run_script(TORRENT_GRADER_SCRIPT, identifier)
+            cached = load_cached_grade(identifier)
+            if cached:
+                output = cached[1]
+            else:
+                output = run_script(TORRENT_GRADER_SCRIPT, identifier)
             name, season = extract_name_and_season(output)
 
             print(json.dumps({
@@ -440,8 +435,10 @@ def main():
             }))
             return
 
-        item_type, categories, torrent_names = parse_torrent_lister_output(
-            run_script(TORRENT_LISTER_SCRIPT, identifier)
+        item_type, categories, torrent_names, item_attributes = (
+            parse_torrent_lister_output(
+                run_script(TORRENT_LISTER_SCRIPT, identifier)
+            )
         )
         item_name = get_tmdb_name(identifier)
 
@@ -467,15 +464,26 @@ def main():
                     if torrent_id in graded_torrents:
                         continue
 
-                    try:
-                        info_output = run_script(TORRENT_GRADER_SCRIPT, torrent_id)
-                        grade = parse_grade(info_output)
-                    except (RuntimeError, ValueError) as error:
-                        print(
-                            f"Skipping torrent {torrent_id}: {error}",
-                            file=sys.stderr,
-                        )
-                        continue
+                    cached = load_cached_grade(torrent_id)
+                    if cached:
+                        grade, info_output = cached
+                    else:
+                        attributes = item_attributes.get(torrent_id)
+                        try:
+                            if not attributes:
+                                raise RuntimeError(
+                                    "the listing response carries no attributes "
+                                    "for this torrent"
+                                )
+                            grade, info_output = grade_and_cache(
+                                torrent_id, attributes
+                            )
+                        except (RuntimeError, ValueError, TypeError, KeyError) as error:
+                            print(
+                                f"Skipping torrent {torrent_id}: {error}",
+                                file=sys.stderr,
+                            )
+                            continue
 
                     graded_torrents[torrent_id] = {
                         "grade": grade,
@@ -505,7 +513,7 @@ def main():
                         if torrent_id in graded_torrents
                     ]
 
-                    ranked.sort(key=lambda item: (-item["grade"], item["id"]))
+                    ranked.sort(key=lambda item: ranking_key(item, item_attributes))
 
                     subcategories.append({
                         "name": child,
@@ -532,7 +540,7 @@ def main():
                     if torrent_id in graded_torrents
                 ]
 
-                ranked.sort(key=lambda item: (-item["grade"], item["id"]))
+                ranked.sort(key=lambda item: ranking_key(item, item_attributes))
 
                 category_results.append({
                     "name": parent,

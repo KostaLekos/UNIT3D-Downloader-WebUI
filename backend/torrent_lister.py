@@ -145,13 +145,25 @@ def main():
         torrents = [torrents]
 
     if kind == "1":
-        movie_torrents = [
-            torrent
-            for torrent in torrents
-            if "id" in torrent
-            and (torrent.get("attributes", {}).get("category") or "").strip().casefold()
-            == "movie"
-        ]
+        movie_torrents = []
+        for torrent in torrents:
+            if "id" not in torrent:
+                continue
+
+            attrs = torrent.get("attributes", {})
+            if (attrs.get("category") or "").strip().casefold() != "movie":
+                continue
+
+            if is_full_disc(attrs):
+                print(
+                    f"[TORRENT SKIPPED] reason=full disc "
+                    f"id={torrent.get('id')} title={attrs.get('name', '')!r}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+
+            movie_torrents.append(torrent)
 
         output = {
             "type": "movie",
@@ -167,12 +179,17 @@ def main():
                 )
                 for torrent in movie_torrents
             },
+            "attributes": {
+                str(torrent["id"]): torrent.get("attributes", {})
+                for torrent in movie_torrents
+            },
         }
     else:
         seasons = {}
         specials = {}
         special_combinations = []
         torrent_names = {}
+        torrent_attributes = {}
 
         for torrent in torrents:
             if "id" not in torrent:
@@ -213,6 +230,7 @@ def main():
 
             torrent_id = str(torrent["id"])
             torrent_names[torrent_id] = title or f"Torrent {torrent_id}"
+            torrent_attributes[torrent_id] = attrs
 
             if season == 0:
                 special_numbers = sorted(
@@ -296,6 +314,7 @@ def main():
             "tmdb_id": tmdb_id,
             "seasons": output_seasons,
             "torrent_names": torrent_names,
+            "attributes": torrent_attributes,
         }
 
     if result.get("links", {}).get("next"):

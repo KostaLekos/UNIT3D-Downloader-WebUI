@@ -18,21 +18,77 @@ TRACKER_URL = require_env("TRACKER_URL")
 API_URL = f"https://{TRACKER_URL}/api/torrents/{{}}"
 CACHE_DIR = Path(__file__).resolve().parent / ".torrent_cache"
 
+# Bump when grading changes so stale entries are re-graded.
+# Keep in sync with CACHE_VERSION in torrent_picker.py.
+CACHE_VERSION = 1
 
-def cache_download_link(torrent_id, link):
-    """Save a validated tracker download URL for the Node download route."""
+
+def validated_link(link):
     if not isinstance(link, str):
-        return
-
+        return None
     parsed = urlparse(link)
     if parsed.scheme != "https" or parsed.hostname != TRACKER_URL:
-        return
+        return None
+    return link
 
+
+def write_cache_entry(torrent_id, entry):
+    if not re.fullmatch(r"\d+", torrent_id):
+        return
     CACHE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     cache_file = CACHE_DIR / f"{torrent_id}.json"
     temp_file = cache_file.with_suffix(".json.tmp")
-    temp_file.write_text(json.dumps({"url": link}), encoding="utf-8")
+    temp_file.write_text(
+        json.dumps(entry, ensure_ascii=False), encoding="utf-8"
+    )
     temp_file.replace(cache_file)
+
+
+def cache_download_link(torrent_id, link):
+    """Save a validated tracker download URL for the Node download route."""
+    link = validated_link(link)
+    if link is None:
+        return
+    write_cache_entry(torrent_id, {"url": link})
+
+
+def load_grading_cache(torrent_id):
+    """Return (grade, info) from a valid cache entry, or None."""
+    if not re.fullmatch(r"\d+", torrent_id):
+        return None
+
+    cache_file = CACHE_DIR / f"{torrent_id}.json"
+    try:
+        entry = json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+    if entry.get("v") != CACHE_VERSION:
+        return None
+
+    grade = entry.get("grade")
+    info = entry.get("info")
+    if (
+        not isinstance(grade, (int, float))
+        or not isinstance(info, str)
+        or not info
+    ):
+        return None
+
+    return grade, info
+
+
+def cache_grading_result(torrent_id, grade, info, link):
+    """Store the full grading result so later runs skip the API call."""
+    entry = {
+        "v": CACHE_VERSION,
+        "grade": round(grade, 1),
+        "info": info,
+    }
+    link = validated_link(link)
+    if link:
+        entry["url"] = link
+    write_cache_entry(torrent_id, entry)
 
 # Video bitrate targets in kb/s, keyed by content class, resolution, and codec.
 # Animated releases use the same maximums as live-action, but retain their
@@ -264,6 +320,12 @@ def main():
         )
 
     torrent_id = sys.argv[1]
+
+    cached = load_grading_cache(torrent_id)
+    if cached:
+        print(cached[1])
+        return
+
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Accept": "application/json",
@@ -288,6 +350,16 @@ def main():
 
     cache_download_link(torrent_id, torrent.get("download_link"))
 
+    total_grade, info = grade_and_cache(torrent_id, torrent)
+    print(info)
+
+
+def grade_attributes(torrent):
+    """Grade API attributes; return (total_grade, report_text).
+
+    Attribute dicts from the filter endpoint work as-is: only "folder" is
+    missing there, and "name"/"files" cover the same release tags.
+    """
     media_info = torrent.get("media_info") or ""
     sections, audio_tracks = parse_mediainfo(media_info)
     general = sections.get("General", {})
@@ -519,22 +591,36 @@ def main():
     label_width = max(len("Field"), *(len(row[0]) for row in rows))
     value_width = max(len("Value"), *(len(str(row[1])) for row in rows))
 
-    print(f"{'Field':<{label_width}}  {'Value':<{value_width}}  Rating  Weight")
-    print(f"{'-' * label_width}  {'-' * value_width}  ------  ------")
-
+    lines = [
+        f"{'Field':<{label_width}}  {'Value':<{value_width}}  Rating  Weight",
+        f"{'-' * label_width}  {'-' * value_width}  ------  ------",
+    ]
     for name, value, rating in rows:
         percentage = weights[name] / total_weight * 100
-        print(
+        lines.append(
             f"{name:<{label_width}}  "
             f"{str(value):<{value_width}}  "
             f"{rating:g}/5     "
             f"{percentage:.1f}%"
         )
+    lines.append(
+        f"\nTotal grade: {total_grade:.1f}/100"
+        f"\nFile size: {file_size}"
+        f"\nContent type: {content_type}"
+        f"\nAnime (Japanese-audio heuristic): {'Yes' if is_anime else 'No'}"
+    )
 
-    print(f"\nTotal grade: {total_grade:.1f}/100")
-    print(f"File size: {file_size}")
-    print(f"Content type: {content_type}")
-    print(f"Anime (Japanese-audio heuristic): {'Yes' if is_anime else 'No'}")
+    info = "\n".join(lines)
+    return total_grade, info
+
+
+def grade_and_cache(torrent_id, attributes):
+    """Grade attributes and store the result in the torrent's cache entry."""
+    total_grade, info = grade_attributes(attributes)
+    cache_grading_result(
+        torrent_id, total_grade, info, attributes.get("download_link")
+    )
+    return total_grade, info
 
 
 if __name__ == "__main__":

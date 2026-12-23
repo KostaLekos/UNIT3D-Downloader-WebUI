@@ -138,7 +138,7 @@ function fetchTorrentFile(url, destination) {
 
     // Only allow downloads from the tracker host; don't turn this into
     // a general-purpose URL fetcher.
-    if (parsed.protocol !== "https:" || parsed.hostname !== trackerURL) {
+    if (parsed.protocol !== "https:" || parsed.hostname !== TRACKER_URL) {
       return reject(new Error("Invalid tracker download URL"));
     }
 
@@ -619,7 +619,29 @@ const downloadMatch =
           "Content-Length": stat.size,
           "X-Content-Type-Options": "nosniff"
         });
-        fs.createReadStream(torrentPath).pipe(res);
+
+        const stream = fs.createReadStream(torrentPath);
+        let cleanedUp = false;
+        const cleanupTorrent = () => {
+          if (cleanedUp) return;
+          cleanedUp = true;
+          // Record the info-hash in the grading cache, then drop the file.
+          const recorder = spawn(
+            "python3",
+            ["-u", path.join(__dirname, "torrent_hash.py"), torrentPath],
+            { cwd: "/app/backend", stdio: ["ignore", "ignore", "pipe"] }
+          );
+          recorder.on("error", () => {
+            fs.unlink(torrentPath, () => {});
+          });
+          recorder.on("close", () => {
+            fs.unlink(torrentPath, () => {});
+          });
+        };
+        stream.once("end", cleanupTorrent);
+        stream.once("error", cleanupTorrent);
+        stream.once("close", cleanupTorrent);
+        stream.pipe(res);
       } catch (error) {
         console.error(`Could not serve torrent ${torrentId}:`, error.message);
         reply(404, "Could not retrieve this torrent file.");
