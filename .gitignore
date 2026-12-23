@@ -1,0 +1,4 @@
+.git
+backend/secrets.json
+backend/.torrent_cache
+backend/__pycache__
