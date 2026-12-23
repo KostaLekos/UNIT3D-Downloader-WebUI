@@ -326,6 +326,90 @@ a:hover {
   border-color: #8f1c13;
 }
 
+.pinned-section {
+  margin: 0.75rem 0;
+  padding: 0.75rem 0.9rem;
+  border: 1px solid #7a2f24;
+  border-left: 0.35rem solid #b42318;
+  border-radius: 8px;
+  background: #211a1a;
+}
+
+.pinned-section h3 {
+  margin: 0 0 0.5rem;
+  font-size: 1.05rem;
+}
+
+.pinned-section p {
+  margin: 0 0 0.5rem;
+  color: var(--muted);
+}
+
+.leftovers-section {
+  margin-top: 1.5rem;
+  padding-top: 0.75rem;
+  border-top: 2px solid var(--border);
+}
+
+.leftovers-section h3 {
+  margin: 0 0 0.5rem;
+}
+
+.leftover-group {
+  margin-top: 0.75rem;
+}
+
+.leftover-group h4 {
+  margin: 0 0 0.25rem;
+}
+
+.pinned-row,
+.leftover-row {
+  padding: 0.5rem 0;
+  border-top: 1px solid var(--border);
+}
+
+.state-badge {
+  display: inline-block;
+  margin-left: 0.5rem;
+  padding: 0.2rem 0.5rem;
+  border-radius: 0.35rem;
+  font-size: 0.8rem;
+  font-weight: 700;
+  background: #3a2a12;
+  color: #ffd8a8;
+}
+
+.state-badge[data-state="external"] {
+  background: #1f3040;
+  color: #bfe2ff;
+}
+
+.unit-label {
+  display: inline-block;
+  margin-left: 0.5rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.pinned-group-heading {
+  margin: 1rem 0 0.35rem;
+  font-size: 0.95rem;
+  color: var(--muted);
+}
+
+.recheck-button {
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.recheck-button:hover:not(:disabled) {
+  background: var(--border);
+  color: var(--text);
+}
+
 @media (max-width: 1100px) {
   body {
     grid-template-columns: minmax(0, 640px) minmax(0, 640px);

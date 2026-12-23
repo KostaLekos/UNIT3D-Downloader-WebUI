@@ -10,6 +10,7 @@ const sidebarSearchForm = document.getElementById("sidebar-search-form");
 const sidebarSearchInput = document.getElementById("sidebar-search-input");
 const seerrRequestedTvIds = new Set();
 const clearSidebarSearchButton = document.getElementById("clear-sidebar-search");
+let currentQueryId = "";
 
 clearSidebarSearchButton.addEventListener("click", () => {
   sidebarSearchInput.value = "";
@@ -368,14 +369,14 @@ form.addEventListener("submit", async (event) => {
           const query = queryIdInput.value.trim();
 
           if (hasExplicitMediaPrefix(query)) {
-            return query;
+            currentQueryId = query;
+          } else if (/^\d+$/.test(query)) {
+            currentQueryId = `${showToggle.checked ? "2" : "1"}.${query}`;
+          } else {
+            currentQueryId = query;
           }
 
-          if (/^\d+$/.test(query)) {
-            return `${showToggle.checked ? "2" : "1"}.${query}`;
-          }
-
-          return query;
+          return currentQueryId;
         })()
       })
     });
@@ -383,14 +384,19 @@ form.addEventListener("submit", async (event) => {
     const responseText = await response.text();
 
     if (!response.ok) {
-      throw new Error(responseText || `Request failed (${response.status})`);
+      throw new Error(
+        responseText.trim() ||
+        `The query request failed (HTTP ${response.status}, ${responseText.length} byte(s) of output)`
+      );
     }
 
     let data;
     try {
       data = JSON.parse(responseText);
     } catch {
-      throw new Error("The server returned an invalid response.");
+      throw new Error(
+        `The query returned an unparseable response (HTTP ${response.status}); first 300 characters: ${responseText.slice(0, 300)}`
+      );
     }
 
     showToggle.disabled = true;
@@ -557,6 +563,10 @@ function renderListing(data) {
     `${data.type || "Item"} · ${data.totalTorrents ?? 0} torrents`;
   options.appendChild(summary);
 
+  const pinnedSection = document.createElement("section");
+  pinnedSection.className = "pinned-section";
+  options.appendChild(pinnedSection);
+
   const allTorrents = (data.categories || []).flatMap((category) => [
     ...(category.torrents || []),
     ...(category.subcategories || []).flatMap(
@@ -671,15 +681,315 @@ function renderListing(data) {
     categoryButtons.appendChild(button);
   }
 
+  const leftoversSection = document.createElement("section");
+  leftoversSection.className = "leftovers-section";
+
   options.appendChild(categoryButtons);
   options.appendChild(subcategoryDivider);
   options.appendChild(subcategoryButtons);
   options.appendChild(torrentList);
+  options.appendChild(leftoversSection);
+
+  renderPinnedSection(pinnedSection, data);
+  renderLeftoversSection(leftoversSection, data);
 
   if (data.categories?.length) {
     categoryButtons.querySelector("button").click();
   } else {
     torrentList.textContent = "No categories were found.";
+  }
+}
+
+function downloadUnit(parentName, category) {
+  const subcategoryName = category && category.name ? category.name : "";
+
+  if (parentName === "Movie") {
+    return "movie-0-0";
+  }
+
+  const seasonMatch = parentName.match(/^Season (\d+)$/);
+  if (seasonMatch) {
+    const season = Number(seasonMatch[1]);
+    const episodeMatch = subcategoryName.match(/^Episode (\d+)$/);
+
+    if (episodeMatch) {
+      return `episode-${season}-${Number(episodeMatch[1])}`;
+    }
+    return `season-${season}-0`;
+  }
+
+  if (parentName === "Specials") {
+    const specialMatch = subcategoryName.match(/^Special (\d+)$/);
+    if (specialMatch) {
+      return `special-0-${Number(specialMatch[1])}`;
+    }
+    return "special-0-0";
+  }
+
+  return "";
+}
+
+function makeStateBadge(state) {
+  const badge = document.createElement("span");
+  badge.className = "state-badge";
+  badge.dataset.state = state === "external" ? "external" : "deprecated";
+  badge.textContent =
+    state === "external"
+      ? "Already in the library from another source"
+      : "Deprecated torrent";
+  return badge;
+}
+
+function makeQbitBadge() {
+  const badge = document.createElement("span");
+  badge.textContent = "Already in qBittorrent";
+  badge.setAttribute("role", "status");
+  badge.style.cssText =
+    "display:inline-block;margin-left:.5rem;padding:.25rem .5rem;" +
+    "border:1px solid #3a7d55;border-radius:6px;background:#203b2b;" +
+    "color:#c7f0d2;font-size:.85rem;";
+  return badge;
+}
+
+function makeRemoveButton(row, listing) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "download-button remove-button";
+  button.textContent = "Remove from qBittorrent";
+  button.title =
+    "Deletes the torrent and its downloaded files in qBittorrent. Files already in the media library are not touched.";
+
+  button.addEventListener("click", async () => {
+    if (!window.confirm(
+      "Remove this torrent from qBittorrent and permanently delete its downloaded content files?"
+    )) {
+      return;
+    }
+
+    button.disabled = true;
+    status.textContent = "Removing…";
+
+    try {
+      const response = await fetch(row.removeUrl, { method: "DELETE" });
+      const message = await response.text();
+
+      if (!response.ok) {
+        throw new Error(
+          message || `qBittorrent removal failed (HTTP ${response.status}).`
+        );
+      }
+
+      for (const key of ["pinned", "leftovers"]) {
+        listing[key] = (listing[key] || []).filter(
+          (entry) => entry.unitKey !== row.unitKey
+        );
+      }
+
+      renderListing(listing);
+      status.textContent = message;
+    } catch (error) {
+      status.textContent = `Could not remove it: ${error.message}`;
+      button.disabled = false;
+    }
+  });
+
+  return button;
+}
+
+function makeRecheckButton(row, listing) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "download-button recheck-button";
+  button.textContent = "Recheck stored record";
+  button.title =
+    "Asks the media library and qBittorrent again. The record clears only once the content is gone from the media library.";
+
+  button.addEventListener("click", async () => {
+    if (!row.checkUrl) {
+      status.textContent =
+        "This entry has no library record to recheck; run the query again to refresh it.";
+      return;
+    }
+
+    button.disabled = true;
+    status.textContent = "Rechecking…";
+
+    try {
+      const response = await fetch(row.checkUrl);
+      const text = await response.text();
+
+      let result;
+      try {
+        result = JSON.parse(text);
+      } catch {
+        throw new Error(
+          `The check returned an unreadable response (HTTP ${response.status}): ${text.slice(0, 200)}`
+        );
+      }
+
+      if (!response.ok) {
+        throw new Error(
+          result.message || `The check failed (HTTP ${response.status}).`
+        );
+      }
+
+      if (result.cleared) {
+        for (const key of ["pinned", "leftovers"]) {
+          listing[key] = (listing[key] || []).filter(
+            (entry) => entry.unitKey !== row.unitKey
+          );
+        }
+      } else {
+        row.inQbittorrent = result.inQbittorrent === true;
+      }
+
+      renderListing(listing);
+      status.textContent = result.message;
+    } catch (error) {
+      status.textContent = `Recheck failed: ${error.message}`;
+      button.disabled = false;
+    }
+  });
+
+  return button;
+}
+
+function makeEntryRow(row, listing) {
+  const rowElement = document.createElement("div");
+
+  const name = document.createElement("h4");
+  const fallbackName = row.id != null ? `Torrent ${row.id}` : "Library content";
+  name.textContent = row.name || fallbackName;
+  rowElement.appendChild(name);
+
+  if (row.label) {
+    const unit = document.createElement("span");
+    unit.className = "unit-label";
+    unit.textContent = row.label;
+    rowElement.appendChild(unit);
+  }
+
+  rowElement.appendChild(makeStateBadge(row.state));
+
+  if (row.inQbittorrent === true) {
+    rowElement.appendChild(makeQbitBadge());
+  }
+
+  if (row.grade != null && row.grade !== "") {
+    const grade = Math.max(0, Math.min(100, Number(row.grade) || 0));
+    const score = document.createElement("span");
+    score.className = "score-badge";
+    score.textContent = `${grade.toFixed(1)}/100`;
+    score.style.backgroundColor = scoreColor(grade);
+    score.style.color = grade >= 50 && grade < 72 ? "#1f2937" : "#fff";
+    rowElement.appendChild(score);
+  }
+
+  if (row.info) {
+    const details = document.createElement("pre");
+    details.textContent = row.info;
+    rowElement.appendChild(details);
+  }
+
+  if (row.state === "deprecated" && row.inQbittorrent === true && row.removeUrl) {
+    rowElement.appendChild(makeRemoveButton(row, listing));
+  } else if (row.checkUrl) {
+    rowElement.appendChild(makeRecheckButton(row, listing));
+  }
+
+  return rowElement;
+}
+
+function renderPinnedSection(section, listing) {
+  section.replaceChildren();
+
+  const pinned = listing.pinned || [];
+  if (!pinned.length) {
+    section.hidden = true;
+    return;
+  }
+
+  const heading = document.createElement("h3");
+  heading.textContent = "Content you already have for this item";
+  section.appendChild(heading);
+
+  const note = document.createElement("p");
+  note.textContent =
+    "Nothing here deletes files from the server. Only a torrent still sitting in qBittorrent " +
+    "can be removed, and content this site never downloaded must be deleted by hand. A " +
+    "record clears itself once the content is gone from the media library, so recheck it " +
+    "after you delete files yourself.";
+  section.appendChild(note);
+
+  appendPinnedGroup(
+    section,
+    "Delisted from this tracker or replaced by a season pack",
+    pinned.filter((entry) => entry.state !== "external"),
+    listing
+  );
+
+  appendPinnedGroup(
+    section,
+    "Already in the media library from another source",
+    pinned.filter((entry) => entry.state === "external"),
+    listing
+  );
+}
+
+function appendPinnedGroup(section, title, rows, listing) {
+  if (!rows.length) return;
+
+  const groupHeading = document.createElement("h4");
+  groupHeading.className = "pinned-group-heading";
+  groupHeading.textContent = title;
+  section.appendChild(groupHeading);
+
+  for (const entry of rows) {
+    const entryRow = makeEntryRow(entry, listing);
+    entryRow.className = "pinned-row";
+    section.appendChild(entryRow);
+  }
+}
+
+function renderLeftoversSection(section, listing) {
+  section.replaceChildren();
+
+  const leftovers = listing.leftovers || [];
+  if (!leftovers.length) {
+    section.hidden = true;
+    return;
+  }
+
+  const heading = document.createElement("h3");
+  heading.textContent = "Leftovers across the whole library";
+  section.appendChild(heading);
+
+  if ((listing.leftoverTotal || 0) > leftovers.length) {
+    const note = document.createElement("p");
+    note.textContent = `Showing ${leftovers.length} of ${listing.leftoverTotal}.`;
+    section.appendChild(note);
+  }
+
+  let group = null;
+  let groupKey = null;
+
+  for (const row of leftovers) {
+    if (groupKey !== String(row.tmdbId)) {
+      groupKey = String(row.tmdbId);
+
+      group = document.createElement("div");
+      group.className = "leftover-group";
+
+      const name = document.createElement("h4");
+      name.textContent = row.itemName || `TMDB ${row.tmdbId}`;
+      group.appendChild(name);
+
+      section.appendChild(group);
+    }
+
+    const entryRow = makeEntryRow(row, listing);
+    entryRow.className = "leftover-row";
+    group.appendChild(entryRow);
   }
 }
 
@@ -868,6 +1178,19 @@ function renderTorrents(category, parentName, container, listing, animeCheckbox,
         }
 
         params.set("name", listing.name || "");
+      }
+
+      const unit = downloadUnit(parentName, category);
+      if (unit) {
+        params.set("unit", unit);
+      }
+
+      if (/^[12]\.\d+$/.test(currentQueryId)) {
+        params.set("item", currentQueryId);
+      }
+
+      if (torrent.name) {
+        params.set("title", torrent.name);
       }
 
       downloadButton.disabled = true;

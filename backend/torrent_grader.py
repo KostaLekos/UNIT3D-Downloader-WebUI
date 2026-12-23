@@ -44,6 +44,24 @@ def write_cache_entry(torrent_id, entry):
     temp_file.replace(cache_file)
 
 
+def read_cache_entry(torrent_id):
+    if not re.fullmatch(r"\d+", torrent_id):
+        return {}
+    cache_file = CACHE_DIR / f"{torrent_id}.json"
+    try:
+        entry = json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return entry if isinstance(entry, dict) else {}
+
+
+def merge_cache_entry(torrent_id, **fields):
+    """Add fields to a cache entry without touching what is already stored."""
+    entry = read_cache_entry(torrent_id)
+    entry.update(fields)
+    write_cache_entry(torrent_id, entry)
+
+
 def cache_download_link(torrent_id, link):
     """Save a validated tracker download URL for the Node download route."""
     link = validated_link(link)
@@ -54,13 +72,8 @@ def cache_download_link(torrent_id, link):
 
 def load_grading_cache(torrent_id):
     """Return (grade, info) from a valid cache entry, or None."""
-    if not re.fullmatch(r"\d+", torrent_id):
-        return None
-
-    cache_file = CACHE_DIR / f"{torrent_id}.json"
-    try:
-        entry = json.loads(cache_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    entry = read_cache_entry(torrent_id)
+    if not entry:
         return None
 
     if entry.get("v") != CACHE_VERSION:

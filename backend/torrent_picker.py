@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 
-import os
 import json
+import os
 import re
+import sqlite3
 import subprocess
 import sys
-import time
 from pathlib import Path
 from urllib.parse import urlparse
+
 import requests
 
+import api_pacing
+import library_map
+import qbittorrent
 from torrent_hash import bencode_info_hash
-from torrent_grader import grade_and_cache
+from torrent_grader import grade_and_cache, merge_cache_entry, read_cache_entry
 
 
 def require_env(name):
@@ -32,34 +36,12 @@ TORRENT_CACHE_DIR = Path(__file__).resolve().parent / ".torrent_cache"
 # Bump when grading changes so stale entries are re-graded.
 # Keep in sync with CACHE_VERSION in torrent_grader.py.
 CACHE_VERSION = 1
-QBIT_URL = require_env("QBIT_URL")
-QBIT_USERNAME = require_env("QBIT_USER")
-QBIT_PASSWORD = require_env("QBIT_PASS")
-
-# Tracker-request pacing, measured from request start to request start:
-# at most ~28 tracker requests per minute. Response latency is not added
-# to the gap, so slow responses don't waste rate-limit budget.
-MIN_SECONDS_BETWEEN_RUNS = 2.1
-last_run_time = 0.0
-
-
-def wait_for_api_slot():
-    """Wait as needed to stay under 30 tracker requests per minute."""
-    if last_run_time:
-        wait = MIN_SECONDS_BETWEEN_RUNS - (time.monotonic() - last_run_time)
-        if wait > 0:
-            time.sleep(wait)
-
-
-def mark_api_request():
-    global last_run_time
-    last_run_time = time.monotonic()
 
 
 def run_script(script, argument):
     """Run a neighboring script, spacing API-using runs."""
-    wait_for_api_slot()
-    mark_api_request()
+    api_pacing.wait_for_api_slot()
+    api_pacing.mark_api_request()
 
     result = subprocess.run(
         [sys.executable, str(script), str(argument)],
@@ -196,6 +178,18 @@ def parse_torrent_lister_output(text):
     return item_type, categories, torrent_names, attributes
 
 
+def category_children(children):
+    """Return (subcategory name, torrent IDs) pairs for one category.
+
+    A category holding a "torrent_ids" key is flat; any other key is a
+    subcategory name, so the shape cannot be told apart by type alone.
+    """
+    if "torrent_ids" in children:
+        return [(None, children["torrent_ids"])]
+
+    return list(children.items())
+
+
 def ranking_key(item, item_attributes):
     """Order by grade, then by how proven the release is, then by id."""
     attributes = item_attributes.get(item["id"], {})
@@ -249,73 +243,159 @@ def category_for_input(value, categories):
     return None
 
 
-def cached_info_hash(torrent_id):
-    """Return the info-hash recorded when the torrent file was fetched."""
-    if not re.fullmatch(r"\d+", torrent_id):
-        return None
+LEFTOVER_LIMIT = 200
 
-    cache_file = TORRENT_CACHE_DIR / f"{torrent_id}.json"
+
+def cached_item_entries(item_id):
+    """Return cached grading entries stamped with the queried item."""
+    entries = {}
+
+    if not TORRENT_CACHE_DIR.is_dir():
+        return entries
+
+    for cache_file in TORRENT_CACHE_DIR.glob("*.json"):
+        torrent_id = cache_file.stem
+        if not re.fullmatch(r"\d+", torrent_id):
+            continue
+        entry = read_cache_entry(torrent_id)
+        if entry.get("item") == item_id:
+            entries[torrent_id] = entry
+
+    return entries
+
+
+def qbit_torrent_index():
+    """Return {torrent id: qBittorrent entry}, or None when qBittorrent is unreachable."""
     try:
-        entry = json.loads(cache_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        entries = qbittorrent.all_torrents()
+    except (requests.RequestException, RuntimeError, OSError) as error:
+        print(f"qBittorrent check failed: {error}", file=sys.stderr)
         return None
 
-    info_hash = entry.get("hash")
-    if isinstance(info_hash, str) and re.fullmatch(r"[0-9a-f]{40}", info_hash):
-        return info_hash
-    return None
+    return qbittorrent.index_by_torrent_id(entries)
 
 
-def check_qbittorrent(torrent_ids):
-    """Return {torrent_id: bool or None} using info-hashes from the cache.
+def pinned_rows(db, tmdb_id, kind, listed_ids, qbit_index, cached_entries):
+    """Build the rows pinned above the listing for the queried item.
 
-    A hash is stored in a torrent's cache entry when its .torrent file is
-    fetched (download or torrent-file routes); never-fetched torrents
-    report None. Listing no longer downloads torrent files.
+    A torrent the tracker no longer lists, or an individual episode a season
+    pack replaced, is deprecated; library content no tracker torrent supplied
+    came from another source.
     """
-    statuses = {str(tid): None for tid in torrent_ids}
+    rows = []
+    credited = set()
 
-    if not QBIT_URL or not QBIT_USERNAME or not QBIT_PASSWORD:
-        print(
-            "qBittorrent check skipped: set QBIT_URL, QBIT_USERNAME, "
-            "and QBIT_PASSWORD.",
-            file=sys.stderr,
-        )
-        return statuses
+    for unit in library_map.item_units(db, tmdb_id):
+        torrent_id = str(unit["torrent_id"]) if unit["torrent_id"] else None
+        if torrent_id and torrent_id in listed_ids and not unit["superseded"]:
+            continue
 
-    session = requests.Session()
-    login = session.post(
-        f"{QBIT_URL}/api/v2/auth/login",
-        data={"username": QBIT_USERNAME, "password": QBIT_PASSWORD},
-        timeout=30,
-    )
-    login.raise_for_status()
+        credited.add(torrent_id)
 
-    if login.status_code not in (200, 204) or (
-        login.status_code == 200 and login.text.strip() != "Ok."
+        entry = cached_entries.get(torrent_id, {}) if torrent_id else {}
+        rows.append({
+            "id": torrent_id,
+            "name": entry.get("title") or unit.get("torrent_name") or f"Torrent {torrent_id}",
+            "tmdbId": tmdb_id,
+            "kind": unit["kind"],
+            "season": unit["season"],
+            "episode": unit["episode"],
+            "unitKey": library_map.unit_key(
+                tmdb_id, unit["kind"], unit["season"], unit["episode"]
+            ),
+            "label": unit["label"],
+            "grade": entry.get("grade"),
+            "info": entry.get("info") or "",
+            "inQbittorrent": bool(qbit_index and torrent_id in qbit_index),
+            "state": "deprecated" if torrent_id else "external",
+            "removeUrl": f"/qbit-torrents/{torrent_id}" if torrent_id else None,
+            "checkUrl": (
+                f"/library-items?tmdbId={tmdb_id}"
+                f"&kind={unit['kind']}&season={unit['season']}"
+                f"&episode={unit['episode']}"
+            ),
+        })
+
+    for torrent_id, entry in sorted(
+        cached_entries.items(), key=lambda item: int(item[0]), reverse=True
     ):
-        raise RuntimeError(
-            f"qBittorrent login was rejected: "
-            f"HTTP {login.status_code}, response {login.text!r}"
+        torrent_id = str(torrent_id)
+        if torrent_id in listed_ids or torrent_id in credited:
+            continue
+
+        rows.append({
+            "id": torrent_id,
+            "name": entry.get("title") or f"Torrent {torrent_id}",
+            "tmdbId": tmdb_id,
+            "kind": kind,
+            "unitKey": f"cache-{torrent_id}",
+            "label": "",
+            "grade": entry.get("grade"),
+            "info": entry.get("info") or "",
+            "inQbittorrent": bool(qbit_index and torrent_id in qbit_index),
+            "state": "deprecated",
+            "removeUrl": f"/qbit-torrents/{torrent_id}",
+            "checkUrl": None,
+        })
+
+    rows.sort(key=lambda row: 0 if row["state"] == "deprecated" else 1)
+    return rows
+
+
+def leftover_rows(db, current_tmdb_id, qbit_index):
+    """Build the leftovers panel that lists such rows for every other item."""
+    rows = []
+    total = 0
+
+    for unit in library_map.all_units(db):
+        if int(unit["tmdb_id"]) == current_tmdb_id:
+            continue
+
+        state = (
+            "external"
+            if unit["source"] == library_map.SOURCE_EXTERNAL
+            else "deprecated"
         )
+        individual_episode = unit["season"] > 0 and unit["episode"] > 0
 
-    existing = session.get(
-        f"{QBIT_URL}/api/v2/torrents/info",
-        timeout=30,
-    )
-    existing.raise_for_status()
-    existing_hashes = {
-        item["hash"].lower()
-        for item in existing.json()
-        if item.get("hash")
-    }
+        if not (state == "external" or individual_episode or unit["superseded"]):
+            continue
 
-    for torrent_id in statuses:
-        info_hash = cached_info_hash(torrent_id)
-        if info_hash:
-            statuses[torrent_id] = info_hash in existing_hashes
+        total += 1
+        torrent_id = str(unit["torrent_id"]) if unit["torrent_id"] else None
 
-    return statuses
+        if len(rows) < LEFTOVER_LIMIT:
+            rows.append({
+                "tmdbId": unit["tmdb_id"],
+                "itemName": unit.get("item_name") or f"TMDB {unit['tmdb_id']}",
+                "kind": unit["kind"],
+                "season": unit["season"],
+                "episode": unit["episode"],
+                "unitKey": library_map.unit_key(
+                    unit["tmdb_id"], unit["kind"], unit["season"], unit["episode"]
+                ),
+                "label": unit["label"],
+                "id": torrent_id,
+                "name": unit.get("torrent_name") or "",
+                "state": state,
+                "removeUrl": f"/qbit-torrents/{torrent_id}" if torrent_id else None,
+                "checkUrl": (
+                    f"/library-items?tmdbId={unit['tmdb_id']}"
+                    f"&kind={unit['kind']}&season={unit['season']}"
+                    f"&episode={unit['episode']}"
+                ),
+                "superseded": bool(unit["superseded"]),
+                "inQbittorrent": bool(qbit_index and torrent_id in qbit_index),
+                "removeUrl": (
+                    f"/qbit-torrents/{torrent_id}"
+                    if torrent_id
+                    else "/library-items"
+                    f"?tmdbId={unit['tmdb_id']}&kind={unit['kind']}"
+                    f"&season={unit['season']}&episode={unit['episode']}"
+                ),
+            })
+
+    return rows, total
 
 
 def mini_shell(categories, graded_torrents):
@@ -409,6 +489,12 @@ def extract_name_and_season(text):
     )
 
 
+def item_identity(identifier):
+    """Return (kind, TMDB id) for a similar-page code like 2.57041."""
+    kind, tmdb_id = identifier.split(".", 1)
+    return ("movie" if kind == "1" else "show"), int(tmdb_id)
+
+
 def main():
     if len(sys.argv) != 2:
         sys.exit(f"Usage: {Path(sys.argv[0]).name} TRACKER_SIMILAR_URL")
@@ -441,25 +527,19 @@ def main():
             )
         )
         item_name = get_tmdb_name(identifier)
+        kind, tmdb_id = item_identity(identifier)
 
         all_torrent_ids = set()
 
-        for parent, children in categories.items():
-            if isinstance(children, dict):
-                for child_torrents in children.values():
-                    all_torrent_ids.update(child_torrents)
-            else:
-                all_torrent_ids.update(children["torrent_ids"])
+        for children in categories.values():
+            for _, torrent_ids in category_children(children):
+                all_torrent_ids.update(torrent_ids)
 
         graded_torrents = {}
+        skipped_grading = []
 
         for parent, children in categories.items():
-            if isinstance(children, dict):
-                groups = children.items()
-            else:
-                groups = [(None, children["torrent_ids"])]
-
-            for child, torrent_ids in groups:
+            for child, torrent_ids in category_children(children):
                 for torrent_id in torrent_ids:
                     if torrent_id in graded_torrents:
                         continue
@@ -479,8 +559,10 @@ def main():
                                 torrent_id, attributes
                             )
                         except (RuntimeError, ValueError, TypeError, KeyError) as error:
+                            skipped_grading.append((torrent_id, str(error)))
                             print(
-                                f"Skipping torrent {torrent_id}: {error}",
+                                f"Could not grade torrent {torrent_id} "
+                                f"({child or parent}): {type(error).__name__}: {error}",
                                 file=sys.stderr,
                             )
                             continue
@@ -490,62 +572,102 @@ def main():
                         "info": info_output,
                     }
 
-        qbit_status = check_qbittorrent(all_torrent_ids)
+                    merge_cache_entry(
+                        torrent_id,
+                        item=identifier,
+                        title=torrent_names.get(torrent_id, ""),
+                    )
+
+        qbit_index = qbit_torrent_index()
+
+        if qbit_index is None:
+            print(
+                "qBittorrent is unavailable, so every in-qBittorrent badge in this listing "
+                "is unknown rather than false; check QBIT_URL, QBIT_USER, and QBIT_PASS.",
+                file=sys.stderr,
+            )
+
+        def qbit_state(torrent_id):
+            if qbit_index is None:
+                return None
+            return torrent_id in qbit_index
+
+        db = library_map.connect()
+        library_map.remember_item(db, tmdb_id, kind, item_name)
+
+        cached_entries = cached_item_entries(identifier)
 
         category_results = []
 
+        def ranked_torrents(torrent_ids):
+            ranked = [
+                {
+                    "id": torrent_id,
+                    "name": torrent_names.get(torrent_id, f"Torrent {torrent_id}"),
+                    "url": f"{BASE_URL}{torrent_id}",
+                    "grade": graded_torrents[torrent_id]["grade"],
+                    "info": graded_torrents[torrent_id]["info"],
+                    "downloadUrl": f"/download/{torrent_id}",
+                    "inQbittorrent": qbit_state(torrent_id),
+                }
+                for torrent_id in torrent_ids
+                if torrent_id in graded_torrents
+            ]
+
+            ranked.sort(key=lambda item: ranking_key(item, item_attributes))
+            return ranked
+
         for parent, children in categories.items():
-            if isinstance(children, dict):
-                subcategories = []
+            groups = category_children(children)
 
-                for child, torrent_ids in children.items():
-                    ranked = [
-                        {
-                            "id": torrent_id,
-                            "name": torrent_names.get(torrent_id, f"Torrent {torrent_id}"),
-                            "url": f"{BASE_URL}{torrent_id}",
-                            "grade": graded_torrents[torrent_id]["grade"],
-                            "info": graded_torrents[torrent_id]["info"],
-                            "downloadUrl": f"/download/{torrent_id}",
-                            "inQbittorrent": qbit_status.get(torrent_id),
-                        }
-                        for torrent_id in torrent_ids
-                        if torrent_id in graded_torrents
-                    ]
-
-                    ranked.sort(key=lambda item: ranking_key(item, item_attributes))
-
-                    subcategories.append({
-                        "name": child,
-                        "torrents": ranked,
-                    })
-
+            if groups and groups[0][0] is None:
                 category_results.append({
                     "name": parent,
-                    "subcategories": subcategories,
+                    "torrents": ranked_torrents(groups[0][1]),
                 })
-            else:
-                torrent_ids = children["torrent_ids"]
-                ranked = [
-                    {
-                        "id": torrent_id,
-                        "name": torrent_names.get(torrent_id, f"Torrent {torrent_id}"),
-                        "url": f"{BASE_URL}{torrent_id}",
-                        "grade": graded_torrents[torrent_id]["grade"],
-                        "info": graded_torrents[torrent_id]["info"],
-                        "downloadUrl": f"/download/{torrent_id}",
-                        "inQbittorrent": qbit_status.get(torrent_id),
-                    }
-                    for torrent_id in torrent_ids
-                    if torrent_id in graded_torrents
-                ]
+                continue
 
-                ranked.sort(key=lambda item: ranking_key(item, item_attributes))
+            category_results.append({
+                "name": parent,
+                "subcategories": [
+                    {"name": child, "torrents": ranked_torrents(torrent_ids)}
+                    for child, torrent_ids in groups
+                ],
+            })
 
-                category_results.append({
-                    "name": parent,
-                    "torrents": ranked,
-                })
+        pinned = pinned_rows(
+            db, tmdb_id, kind, all_torrent_ids, qbit_index, cached_entries
+        )
+        leftovers, leftover_total = leftover_rows(db, tmdb_id, qbit_index)
+
+        stored_units = db.execute("SELECT COUNT(*) FROM units").fetchone()[0]
+
+        if skipped_grading:
+            print(
+                f"{len(skipped_grading)} torrent(s) could not be graded and are missing "
+                f"from the listing: "
+                + "; ".join(
+                    f"{torrent_id}: {reason}" for torrent_id, reason in skipped_grading
+                ),
+                file=sys.stderr,
+            )
+
+        if not stored_units:
+            print(
+                "The library map holds no units, so nothing can be pinned as deprecated "
+                "or from another source. Either the startup scan has not finished, or no "
+                "media library section matches the names this site writes.",
+                file=sys.stderr,
+            )
+
+        print(
+            f"Listing summary for {identifier}: {len(all_torrent_ids)} torrent(s) listed, "
+            f"{len(graded_torrents)} graded, {len(cached_entries)} cached under this "
+            f"item, {len(pinned)} pinned row(s), {leftover_total} leftover row(s), "
+            f"{stored_units} unit(s) stored overall, qBittorrent "
+            f"{'available' if qbit_index is not None else 'unavailable'}.",
+            file=sys.stderr,
+        )
 
         print(json.dumps({
             "mode": "listing",
@@ -553,16 +675,24 @@ def main():
             "type": item_type.title(),
             "totalTorrents": len(all_torrent_ids),
             "categories": category_results,
-        }))
+            "pinned": pinned,
+            "leftovers": leftovers,
+            "leftoverTotal": leftover_total,
+        }, ensure_ascii=False))
 
     except (
         ValueError,
         RuntimeError,
         json.JSONDecodeError,
         requests.RequestException,
+        sqlite3.Error,
     ) as error:
-        sys.exit(str(error))
+        sys.exit(f"{type(error).__name__}: {error}")
 
 
 if __name__ == "__main__":
-    main()
+    api_pacing.begin_query()
+    try:
+        main()
+    finally:
+        api_pacing.end_query()

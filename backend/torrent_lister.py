@@ -125,20 +125,50 @@ def main():
     kind, tmdb_id = match.groups()
 
     # Exactly one request; subsequent pages are not fetched.
-    response = requests.get(
-        API_URL,
-        headers={
-            "Authorization": f"Bearer {API_KEY}",
-            "Accept": "application/json",
-        },
-        params={
-            "tmdbId": tmdb_id,
-            "perPage": 1000,
-        },
-        timeout=30,
-    )
-    response.raise_for_status()
-    result = response.json()
+    try:
+        response = requests.get(
+            API_URL,
+            headers={
+                "Authorization": f"Bearer {API_KEY}",
+                "Accept": "application/json",
+            },
+            params={
+                "tmdbId": tmdb_id,
+                "perPage": 1000,
+            },
+            timeout=30,
+        )
+    except requests.RequestException as exc:
+        sys.exit(
+            f"Tracker filter request for TMDB ID {tmdb_id} failed: "
+            f"{type(exc).__name__}: {exc}"
+        )
+
+    if response.status_code == 429:
+        sys.exit(
+            "The tracker rate limited this request (HTTP 429) for TMDB ID "
+            f"{tmdb_id}; the pipeline must stay under its per-minute request cap."
+        )
+
+    if response.status_code in (401, 403):
+        sys.exit(
+            f"The tracker rejected the API key (HTTP {response.status_code}) for TMDB ID "
+            f"{tmdb_id}; regenerate the value in TRACKER_API_KEY."
+        )
+
+    if response.status_code >= 400:
+        sys.exit(
+            f"Tracker filter request for TMDB ID {tmdb_id} returned HTTP "
+            f"{response.status_code}: {response.text[:200]!r}"
+        )
+
+    try:
+        result = response.json()
+    except ValueError:
+        sys.exit(
+            f"Tracker filter response for TMDB ID {tmdb_id} is not JSON; first 200 "
+            f"characters: {response.text[:200]!r}"
+        )
 
     torrents = result.get("data", [])
     if isinstance(torrents, dict):

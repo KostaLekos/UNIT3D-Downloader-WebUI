@@ -4,57 +4,58 @@ import sys
 from pathlib import Path
 
 import requests
-from torrent_picker import (
-    QBIT_PASSWORD,
-    QBIT_URL,
-    QBIT_USERNAME,
-    TORRENT_CACHE_DIR,
-    bencode_info_hash,
-    cached_info_hash,
-)
+
+import library_map
+import qbittorrent
+
+CACHE_DIR = Path(__file__).resolve().parent / ".torrent_cache"
+
+
+def clear_cached_data(torrent_id):
+    """Delete every cached file held for one torrent."""
+    cleared = []
+
+    for name in (f"{torrent_id}.json", f"{torrent_id}.torrent"):
+        try:
+            (CACHE_DIR / name).unlink()
+            cleared.append(name)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            print(f"Could not clear {name}: {error}", file=sys.stderr)
+
+    return cleared
 
 
 def main():
-    if len(sys.argv) != 2 or not re.fullmatch(r"\d+", sys.argv[1]):
+    argv = sys.argv[1:]
+
+    if not argv or not re.fullmatch(r"\d+", argv[0]):
         raise ValueError("Usage: torrent_remover.py TORRENT_ID")
 
-    torrent_id = sys.argv[1]
-    info_hash = cached_info_hash(torrent_id)
+    torrent_id = argv[0]
 
-    if not info_hash:
-        torrent_file = TORRENT_CACHE_DIR / f"{torrent_id}.torrent"
-        if torrent_file.is_file():
-            info_hash = bencode_info_hash(torrent_file.read_bytes())
+    index = qbittorrent.index_by_torrent_id(qbittorrent.all_torrents())
+    entry = index.get(torrent_id)
 
-    if not info_hash:
-        raise ValueError(
-            "No info hash is cached for this torrent; it can only be "
-            "removed if it was added to qBittorrent through this site."
-        )
+    messages = []
 
-    with requests.Session() as session:
-        login = session.post(
-            f"{QBIT_URL.rstrip('/')}/api/v2/auth/login",
-            data={"username": QBIT_USERNAME, "password": QBIT_PASSWORD},
-            timeout=30,
-        )
-        login.raise_for_status()
+    if entry and entry.get("hash"):
+        qbittorrent.delete_torrent(entry["hash"])
+        messages.append("Removed the torrent and its content files from qBittorrent.")
+    else:
+        messages.append("The torrent was not in qBittorrent.")
 
-        if login.status_code not in (200, 204) or (
-            login.status_code == 200 and login.text.strip() != "Ok."
-        ):
-            raise RuntimeError(
-                f"qBittorrent login rejected: HTTP {login.status_code}"
-            )
+    db = library_map.connect()
+    units = library_map.delete_units_for_torrent(db, int(torrent_id))
+    if units:
+        messages.append(f"Dropped {units} library record(s) credited to it.")
 
-        response = session.post(
-            f"{QBIT_URL.rstrip('/')}/api/v2/torrents/delete",
-            data={"hashes": info_hash, "deleteFiles": "true"},
-            timeout=30,
-        )
-        response.raise_for_status()
+    cleared = clear_cached_data(torrent_id)
+    if cleared:
+        messages.append(f"Deleted cached data: {', '.join(cleared)}.")
 
-    print("Removed torrent and its content files from qBittorrent.")
+    print(" ".join(messages))
 
 
 if __name__ == "__main__":
@@ -63,4 +64,3 @@ if __name__ == "__main__":
     except (OSError, ValueError, RuntimeError, requests.RequestException) as error:
         print(f"Error: {error}", file=sys.stderr)
         sys.exit(1)
-

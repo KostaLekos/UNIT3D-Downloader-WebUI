@@ -1,23 +1,13 @@
 #!/usr/bin/env python3
-import os
 import re
 import sys
 from pathlib import Path
-from urllib.parse import urlparse
+
 import requests
 
+import library_map
+import qbittorrent
 from torrent_hash import record_hash
-
-
-def require_env(name):
-    value = os.environ.get(name, "").strip()
-    if not value:
-        raise RuntimeError(f"Missing or empty environment variable: {name}")
-    return value
-
-QBIT_URL = require_env("QBIT_URL")
-QBIT_USERNAME = require_env("QBIT_USER")
-QBIT_PASSWORD = require_env("QBIT_PASS")
 
 
 CATEGORIES = {
@@ -28,14 +18,20 @@ CATEGORIES = {
     "bluray": "Blu-ray",
 }
 
+UNIT_KEY = re.compile(r"(movie|season|special|episode)-(\d+)-(\d+)")
+
+
 def usage():
     print(
-        "Usage: python torrent_downloader.py TORRENT_FILE TYPE [NAME] [SEASON]\n"
+        "Usage: python torrent_downloader.py TORRENT_FILE TYPE "
+        "[--name NAME] [--season SEASON] [--item 2.TMDB_ID] "
+        "[--unit UNIT_KEY] [--title TITLE]\n"
         "Types: show, anime, movie, anime_movie, bluray\n"
         "For show/anime, provide NAME and SEASON (a number or 'special').",
         file=sys.stderr,
     )
     sys.exit(2)
+
 
 def safe_name(value):
     # Prevent names from creating unintended directories.
@@ -44,31 +40,50 @@ def safe_name(value):
         raise ValueError("NAME must be non-empty and cannot contain path separators.")
     return value
 
-def main():
-    if len(sys.argv) not in (3, 5):
+
+def parse_args(argv):
+    """Return the torrent path, type, and the optional download details."""
+    if len(argv) < 2 or argv[0].startswith("--"):
         usage()
 
-    torrent_file = Path(sys.argv[1])
-    raw_type = sys.argv[2].strip().lower().replace(" ", "_")
+    options = {}
+    index = 2
+    while index < len(argv):
+        flag = argv[index]
+        if not flag.startswith("--") or index + 1 >= len(argv):
+            usage()
+        options[flag[2:]] = argv[index + 1]
+        index += 2
+
+    return argv[0], argv[1], options
+
+
+def parse_unit(value):
+    match = UNIT_KEY.fullmatch(value)
+    if not match:
+        raise ValueError("UNIT must look like season-3-0 or episode-2-5.")
+    return int(match.group(2)), int(match.group(3))
+
+
+def main():
+    torrent_arg, type_arg, options = parse_args(sys.argv[1:])
+
+    torrent_file = Path(torrent_arg)
+    raw_type = type_arg.strip().lower().replace(" ", "_")
     torrent_type = re.sub(r"_+", "_", raw_type)
 
     if torrent_type not in CATEGORIES:
-        raise ValueError(f"Unknown type: {sys.argv[2]!r}")
-
-    base_url = QBIT_URL.rstrip("/")
-    username = QBIT_USERNAME
-    password = QBIT_PASSWORD
+        raise ValueError(f"Unknown type: {type_arg!r}")
 
     is_series = torrent_type in {"show", "anime"}
-    if is_series != (len(sys.argv) == 5):
+
+    name = options.get("name")
+    season = options.get("season")
+
+    if is_series and (not name or not season):
         usage()
     if not torrent_file.is_file():
         raise FileNotFoundError(f"Torrent file not found: {torrent_file}")
-
-    # Require HTTPS for non-local hosts to avoid sending credentials in cleartext.
-    parsed = urlparse(base_url)
-    if parsed.scheme != "https" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
-        raise ValueError("Use HTTPS for QBIT_URL unless connecting to localhost.")
 
     category = CATEGORIES[torrent_type]
     data = {
@@ -77,8 +92,8 @@ def main():
     }
 
     if is_series:
-        name = safe_name(sys.argv[3])
-        season = sys.argv[4].strip().lower()
+        name = safe_name(name)
+        season = season.strip().lower()
         if season == "special":
             folder = "Specials"
         elif season.isdigit() and int(season) > 0:
@@ -89,22 +104,10 @@ def main():
         section = "anime" if torrent_type == "anime" else "shows"
         data["savepath"] = f"/data/jellyfin/{section}/{name}/{folder}"
 
-    session = requests.Session()
+    session, base_url = qbittorrent.login()
+
+    info_hash = None
     try:
-        login = session.post(
-            f"{base_url}/api/v2/auth/login",
-            data={"username": username, "password": password},
-            timeout=30,
-        )
-        login.raise_for_status()
-
-        if login.status_code not in (200, 204) or (
-            login.status_code == 200 and login.text.strip() != "Ok."
-        ):
-            raise RuntimeError(
-                f"Login was rejected: HTTP {login.status_code}, response {login.text!r}"
-            )
-
         with torrent_file.open("rb") as torrent:
             response = session.post(
                 f"{base_url}/api/v2/torrents/add",
@@ -127,12 +130,52 @@ def main():
             raise RuntimeError(f"Unexpected response from qBittorrent: {response.text!r}")
     finally:
         try:
-            record_hash(torrent_file)
+            info_hash = record_hash(torrent_file)
         except (OSError, ValueError):
             pass
         torrent_file.unlink()
 
+    record_library_unit(torrent_arg, torrent_type, options, info_hash)
+
     print(f"Added {torrent_file.name} to category {category!r} and deleted the torrent file.")
+
+
+def record_library_unit(torrent_arg, torrent_type, options, info_hash):
+    """Note which tracker torrent supplied which library unit."""
+    item = options.get("item")
+    unit = options.get("unit")
+
+    if not item or not unit:
+        return
+
+    if not re.fullmatch(r"[12]\.\d+", item):
+        raise ValueError("ITEM must look like 2.57041.")
+
+    kind, raw_tmdb_id = item.split(".", 1)
+    kind = "movie" if kind == "1" else "show"
+
+    season, episode = parse_unit(unit)
+
+    if torrent_arg.endswith(".torrent"):
+        torrent_stem = Path(torrent_arg).stem
+    else:
+        torrent_stem = ""
+
+    if not torrent_stem.isdigit():
+        return
+
+    db = library_map.connect()
+    library_map.record_unit(
+        db,
+        int(raw_tmdb_id),
+        kind,
+        season,
+        episode,
+        torrent_id=int(torrent_stem),
+        torrent_name=options.get("title"),
+        info_hash=info_hash,
+    )
+
 
 if __name__ == "__main__":
     try:
@@ -140,4 +183,3 @@ if __name__ == "__main__":
     except (KeyError, ValueError, OSError, requests.RequestException, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
-
